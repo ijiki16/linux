@@ -306,9 +306,10 @@
 				regulator-always-on;
 			};
 
+			/* Panel VDD: keep the power-on 3.0V */
 			camldo2_reg: camldo2 {
-				regulator-min-microvolt = <1300000>;
-				regulator-max-microvolt = <3300000>;
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3000000>;
 				regulator-always-on;
 			};
 
@@ -427,8 +428,9 @@
 				regulator-always-on;
 			};
 
+			/* 1.8V I/O rail, also the panel's VDDI */
 			iosr1_reg: iosr1 {
-				regulator-min-microvolt = <860000>;
+				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-always-on;
 			};
@@ -511,5 +513,22 @@
 		 * interrupt, and Kona GPIO only supports edge triggers.
 		 * The in-band SDIO interrupt is used instead.
 		 */
+	};
+};
+
+&axipv {
+	status = "okay";
+};
+
+&dsi {
+	status = "okay";
+
+	panel@0 {
+		compatible = "samsung,logands-panel", "novatek,nt35510";
+		reg = <0>;
+		reset-gpios = <&gpio 22 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&camldo2_reg>;
+		vddi-supply = <&iosr1_reg>;
+		backlight = <&backlight>;
 	};
 };
