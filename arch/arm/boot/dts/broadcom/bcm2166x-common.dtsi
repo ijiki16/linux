@@ -61,7 +61,7 @@
 			reg = <0x01004800 0x7f4>;
 		};
 
-		timer@1006000 {
+		hub_timer: timer@1006000 {
 			compatible = "brcm,kona-timer";
 			reg = <0x01006000 0x1c>;
 			interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>;

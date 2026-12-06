@@ -64,6 +64,23 @@
 	compatible = "brcm,bcm21664-gpio", "brcm,kona-gpio";
 };
 
+&hub {
+	chipreg: syscon@1004000 {
+		compatible = "brcm,bcm21664-chipreg", "syscon";
+		reg = <0x01004000 0x800>;
+	};
+};
+
+&hub_timer {
+	compatible = "brcm,bcm21664-timer", "brcm,kona-timer";
+	/* One for each compare channel */
+	interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 51 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 50 IRQ_TYPE_LEVEL_HIGH>;
+	brcm,chipreg = <&chipreg>;
+};
+
 &pmu_bsc {
 	compatible = "brcm,bcm21664-i2c", "brcm,kona-i2c";
 };
