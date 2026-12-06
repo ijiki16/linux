@@ -670,13 +670,6 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		}
 	}
 
-	error = zinitix_init_input_dev(bt541);
-	if (error) {
-		dev_err(&client->dev,
-			"Failed to initialize input device: %d\n", error);
-		return error;
-	}
-
 	error = device_property_read_u32(&client->dev, "zinitix,mode",
 					 &bt541->zinitix_mode);
 	if (error < 0) {
@@ -693,6 +686,19 @@ static int zinitix_ts_probe(struct i2c_client *client)
 			"Malformed zinitix,mode property, must be 2 (supplied: %d)\n",
 			bt541->zinitix_mode);
 		return -EINVAL;
+	}
+
+	/*
+	 * Registering the input device may open it, and so power up and
+	 * configure the controller, right away: the keyboard handler
+	 * connects to devices with touch keys. Everything the controller
+	 * setup uses must be known by now.
+	 */
+	error = zinitix_init_input_dev(bt541);
+	if (error) {
+		dev_err(&client->dev,
+			"Failed to initialize input device: %d\n", error);
+		return error;
 	}
 
 	return 0;
