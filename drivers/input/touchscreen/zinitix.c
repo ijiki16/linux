@@ -132,8 +132,11 @@
 #define MAX_SUPPORTED_FINGER_NUM		5
 #define MAX_SUPPORTED_BUTTON_NUM		8
 
+#define CHIP_OFF_DELAY				50 // ms
 #define CHIP_ON_DELAY				15 // ms
 #define FIRMWARE_ON_DELAY			40 // ms
+
+#define ZINITIX_POWER_UP_TRIES			3
 
 struct point_coord {
 	__le16	x;
@@ -487,7 +490,7 @@ out:
 	return IRQ_HANDLED;
 }
 
-static int zinitix_start(struct bt541_ts_data *bt541)
+static int zinitix_power_up(struct bt541_ts_data *bt541)
 {
 	int error;
 
@@ -515,13 +518,37 @@ static int zinitix_start(struct bt541_ts_data *bt541)
 		goto err_disable_regulators;
 	}
 
-	enable_irq(bt541->client->irq);
-
 	return 0;
 
 err_disable_regulators:
 	regulator_bulk_disable(ARRAY_SIZE(bt541->supplies), bt541->supplies);
 	return error;
+}
+
+static int zinitix_start(struct bt541_ts_data *bt541)
+{
+	int tries = 1;
+	int error;
+
+	/*
+	 * A controller that kept its power, for example across a warm
+	 * reboot, may not answer the power-on sequence until its supplies
+	 * have been cut. The vendor driver power-cycles it and retries.
+	 */
+	error = zinitix_power_up(bt541);
+	while (error && tries < ZINITIX_POWER_UP_TRIES) {
+		dev_warn(&bt541->client->dev,
+			 "Touch controller not responding, power-cycling it\n");
+		msleep(CHIP_OFF_DELAY);
+		error = zinitix_power_up(bt541);
+		tries++;
+	}
+	if (error)
+		return error;
+
+	enable_irq(bt541->client->irq);
+
+	return 0;
 }
 
 static int zinitix_stop(struct bt541_ts_data *bt541)
