@@ -132,8 +132,11 @@
 #define MAX_SUPPORTED_FINGER_NUM		5
 #define MAX_SUPPORTED_BUTTON_NUM		8
 
+#define CHIP_OFF_DELAY				50 // ms
 #define CHIP_ON_DELAY				15 // ms
 #define FIRMWARE_ON_DELAY			40 // ms
+
+#define ZINITIX_POWER_UP_TRIES			3
 
 struct point_coord {
 	__le16	x;
@@ -150,6 +153,21 @@ struct touch_event {
 	u8	finger_mask;
 	u8	time_stamp;
 	struct point_coord point_coord[MAX_SUPPORTED_FINGER_NUM];
+};
+
+/* Touch mode 0 reports contacts without minor width and angle */
+struct point_coord_mode0 {
+	__le16	x;
+	__le16	y;
+	u8	width;
+	u8	sub_status;
+};
+
+struct touch_event_mode0 {
+	__le16	status;
+	u8	finger_cnt;
+	u8	time_stamp;
+	struct point_coord_mode0 point_coord[MAX_SUPPORTED_FINGER_NUM];
 };
 
 struct bt541_ts_data {
@@ -440,26 +458,73 @@ static void zinitix_report_keys(struct bt541_ts_data *bt541, u16 icon_events)
 				 bt541->keycodes[i], icon_events & BIT(i));
 }
 
+static void zinitix_report_fingers(struct bt541_ts_data *bt541,
+				   const struct touch_event *touch_event)
+{
+	unsigned long finger_mask = touch_event->finger_mask;
+	int i;
+
+	for_each_set_bit(i, &finger_mask, MAX_SUPPORTED_FINGER_NUM) {
+		const struct point_coord *p = &touch_event->point_coord[i];
+
+		/* Only process contacts that are actually reported */
+		if (p->sub_status & SUB_BIT_EXIST)
+			zinitix_report_finger(bt541, i, p);
+	}
+}
+
+static void zinitix_report_fingers_mode0(struct bt541_ts_data *bt541,
+					 const struct touch_event_mode0 *touch_event)
+{
+	int i;
+
+	/*
+	 * Report every contact with SUB_BIT_EXIST set, as the vendor driver
+	 * does: a contact that has not moved since the last report has only
+	 * that bit set, and the byte after the status counts the contacts
+	 * instead of flagging them.
+	 */
+	for (i = 0; i < MAX_SUPPORTED_FINGER_NUM; i++) {
+		const struct point_coord_mode0 *p = &touch_event->point_coord[i];
+
+		if (!(p->sub_status & SUB_BIT_EXIST))
+			continue;
+
+		input_mt_slot(bt541->input_dev, i);
+		input_mt_report_slot_state(bt541->input_dev, MT_TOOL_FINGER,
+					   true);
+		touchscreen_report_pos(bt541->input_dev, &bt541->prop,
+				       le16_to_cpu(p->x), le16_to_cpu(p->y),
+				       true);
+		input_report_abs(bt541->input_dev, ABS_MT_TOUCH_MAJOR, p->width);
+	}
+}
+
 static irqreturn_t zinitix_ts_irq_handler(int irq, void *bt541_handler)
 {
 	struct bt541_ts_data *bt541 = bt541_handler;
 	struct i2c_client *client = bt541->client;
-	struct touch_event touch_event;
-	unsigned long finger_mask;
+	union {
+		struct touch_event mode2;
+		struct touch_event_mode0 mode0;
+	} touch_event;
 	__le16 icon_events;
+	size_t len;
 	int error;
-	int i;
 
-	memset(&touch_event, 0, sizeof(struct touch_event));
+	len = bt541->zinitix_mode == 0 ? sizeof(touch_event.mode0) :
+					  sizeof(touch_event.mode2);
+	memset(&touch_event, 0, sizeof(touch_event));
 
 	error = zinitix_read_data(bt541->client, ZINITIX_POINT_STATUS_REG,
-				  &touch_event, sizeof(struct touch_event));
+				  &touch_event, len);
 	if (error) {
 		dev_err(&client->dev, "Failed to read in touchpoint struct\n");
 		goto out;
 	}
 
-	if (le16_to_cpu(touch_event.status) & BIT_ICON_EVENT) {
+	/* Both report formats start with the status word */
+	if (le16_to_cpu(touch_event.mode2.status) & BIT_ICON_EVENT) {
 		error = zinitix_read_data(bt541->client, bt541->icon_status_reg,
 					  &icon_events, sizeof(icon_events));
 		if (error) {
@@ -470,14 +535,10 @@ static irqreturn_t zinitix_ts_irq_handler(int irq, void *bt541_handler)
 		zinitix_report_keys(bt541, le16_to_cpu(icon_events));
 	}
 
-	finger_mask = touch_event.finger_mask;
-	for_each_set_bit(i, &finger_mask, MAX_SUPPORTED_FINGER_NUM) {
-		const struct point_coord *p = &touch_event.point_coord[i];
-
-		/* Only process contacts that are actually reported */
-		if (p->sub_status & SUB_BIT_EXIST)
-			zinitix_report_finger(bt541, i, p);
-	}
+	if (bt541->zinitix_mode == 0)
+		zinitix_report_fingers_mode0(bt541, &touch_event.mode0);
+	else
+		zinitix_report_fingers(bt541, &touch_event.mode2);
 
 	input_mt_sync_frame(bt541->input_dev);
 	input_sync(bt541->input_dev);
@@ -487,7 +548,7 @@ out:
 	return IRQ_HANDLED;
 }
 
-static int zinitix_start(struct bt541_ts_data *bt541)
+static int zinitix_power_up(struct bt541_ts_data *bt541)
 {
 	int error;
 
@@ -505,15 +566,43 @@ static int zinitix_start(struct bt541_ts_data *bt541)
 	if (error) {
 		dev_err(&bt541->client->dev,
 			"Error while sending power-on sequence: %d\n", error);
-		return error;
+		goto err_disable_regulators;
 	}
 
 	error = zinitix_init_touch(bt541);
 	if (error) {
 		dev_err(&bt541->client->dev,
 			"Error while configuring touch IC\n");
-		return error;
+		goto err_disable_regulators;
 	}
+
+	return 0;
+
+err_disable_regulators:
+	regulator_bulk_disable(ARRAY_SIZE(bt541->supplies), bt541->supplies);
+	return error;
+}
+
+static int zinitix_start(struct bt541_ts_data *bt541)
+{
+	int tries = 1;
+	int error;
+
+	/*
+	 * A controller that kept its power, for example across a warm
+	 * reboot, may not answer the power-on sequence until its supplies
+	 * have been cut. The vendor driver power-cycles it and retries.
+	 */
+	error = zinitix_power_up(bt541);
+	while (error && tries < ZINITIX_POWER_UP_TRIES) {
+		dev_warn(&bt541->client->dev,
+			 "Touch controller not responding, power-cycling it\n");
+		msleep(CHIP_OFF_DELAY);
+		error = zinitix_power_up(bt541);
+		tries++;
+	}
+	if (error)
+		return error;
 
 	enable_irq(bt541->client->irq);
 
@@ -670,13 +759,6 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		}
 	}
 
-	error = zinitix_init_input_dev(bt541);
-	if (error) {
-		dev_err(&client->dev,
-			"Failed to initialize input device: %d\n", error);
-		return error;
-	}
-
 	error = device_property_read_u32(&client->dev, "zinitix,mode",
 					 &bt541->zinitix_mode);
 	if (error < 0) {
@@ -684,15 +766,28 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		bt541->zinitix_mode = DEFAULT_TOUCH_POINT_MODE;
 	}
 
-	if (bt541->zinitix_mode != 2) {
+	if (bt541->zinitix_mode != 0 && bt541->zinitix_mode != 2) {
 		/*
-		 * If there are devices that don't support mode 2, support
-		 * for other modes (0, 1) will be needed.
+		 * If there are devices that support neither mode 0 nor
+		 * mode 2, support for mode 1 will be needed.
 		 */
 		dev_err(&client->dev,
-			"Malformed zinitix,mode property, must be 2 (supplied: %d)\n",
+			"Malformed zinitix,mode property, must be 0 or 2 (supplied: %d)\n",
 			bt541->zinitix_mode);
 		return -EINVAL;
+	}
+
+	/*
+	 * Registering the input device may open it, and so power up and
+	 * configure the controller, right away: the keyboard handler
+	 * connects to devices with touch keys. Everything the controller
+	 * setup uses must be known by now.
+	 */
+	error = zinitix_init_input_dev(bt541);
+	if (error) {
+		dev_err(&client->dev,
+			"Failed to initialize input device: %d\n", error);
+		return error;
 	}
 
 	return 0;

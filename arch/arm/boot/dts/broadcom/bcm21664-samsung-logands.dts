@@ -252,7 +252,8 @@
 
 		vcca-supply = <&gpldo2_reg>;
 
-		zinitix,mode = <2>;
+		/* The firmware reports mode 0 contacts whatever the mode */
+		zinitix,mode = <0>;
 		linux,keycodes = <KEY_MENU>, <KEY_BACK>;
 
 		touchscreen-size-x = <480>;
