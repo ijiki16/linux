@@ -54,6 +54,7 @@ select:
           - atmel,sama5d3-sfrbu
           - atmel,sama5d4-sfrbu
           - axis,artpec6-syscon
+          - brcm,bcm21664-chipreg
           - brcm,cru-clkset
           - brcm,sr-cdru
           - brcm,sr-mhb
@@ -167,6 +168,7 @@ properties:
               - atmel,sama5d3-sfrbu
               - atmel,sama5d4-sfrbu
               - axis,artpec6-syscon
+              - brcm,bcm21664-chipreg
               - brcm,cru-clkset
               - brcm,sr-cdru
               - brcm,sr-mhb
