@@ -12,8 +12,10 @@
 #include <linux/clk.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
+#include <linux/spinlock.h>
 
 #include <linux/io.h>
+#include <linux/iopoll.h>
 
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -23,10 +25,27 @@
 #define KONA_GPTIMER_STCS_OFFSET			0x00000000
 #define KONA_GPTIMER_STCLO_OFFSET			0x00000004
 #define KONA_GPTIMER_STCHI_OFFSET			0x00000008
-#define KONA_GPTIMER_STCM0_OFFSET			0x0000000C
+#define KONA_GPTIMER_STCM_OFFSET(ch)			(0x0000000C + 4 * (ch))
 
-#define KONA_GPTIMER_STCS_TIMER_MATCH_SHIFT		0
-#define KONA_GPTIMER_STCS_COMPARE_ENABLE_SHIFT		4
+/*
+ * STCS holds four bits for each of the four compare channels: the match
+ * status (write 1 to clear), the compare enable, and two bits that show
+ * whether a change of the compare enable or of the match register has
+ * reached the 32 kHz timer clock domain yet.
+ */
+#define KONA_GPTIMER_STCS_TIMER_MATCH(ch)		BIT(ch)
+#define KONA_GPTIMER_STCS_TIMER_MATCH_MASK		GENMASK(3, 0)
+#define KONA_GPTIMER_STCS_COMPARE_ENABLE(ch)		BIT((ch) + 4)
+#define KONA_GPTIMER_STCS_COMPARE_ENABLE_SYNC(ch)	BIT((ch) + 8)
+#define KONA_GPTIMER_STCS_STCM_SYNC(ch)			BIT((ch) + 12)
+
+/* The clock event device uses compare channel 0 */
+#define KONA_TIMER_GLOBAL_CHANNEL		0
+
+#define KONA_TIMER_MIN_DELTA			6
+#define KONA_TIMER_MAX_DELTA			0x7fffffff
+/* A change takes two or three 32 kHz cycles to sync */
+#define KONA_TIMER_SYNC_TIMEOUT_US		1000
 
 /*
  * On the BCM21664 the CHIPREG HUB_TIMER_WIDTH register sets how the channels
@@ -47,27 +66,66 @@ static struct kona_bcm_timers timers;
 
 static u32 arch_timer_rate;
 
+struct kona_timer_channel {
+	struct clock_event_device evt;
+	unsigned int ch;
+};
+
+/* The channels share STCS, so its read-modify-write cycles are serialized */
+static DEFINE_RAW_SPINLOCK(kona_timer_lock);
+
 /*
- * We use the peripheral timers for system tick, the cpu global timer for
- * profile tick
+ * Wait until the last change of channel @ch's compare enable or match
+ * register has reached the timer, as the hardware must not be given a new
+ * one before that.
  */
-static void kona_timer_disable_and_clear(void __iomem *base)
+static void kona_timer_sync(unsigned int ch)
 {
-	uint32_t reg;
+	void __iomem *stcs = timers.tmr_regs + KONA_GPTIMER_STCS_OFFSET;
+	u32 mask, want, reg;
 
-	/*
-	 * clear and disable interrupts
-	 * We are using compare/match register 0 for our system interrupts
-	 */
-	reg = readl(base + KONA_GPTIMER_STCS_OFFSET);
+	mask = KONA_GPTIMER_STCS_COMPARE_ENABLE_SYNC(ch);
+	if (readl(stcs) & KONA_GPTIMER_STCS_COMPARE_ENABLE(ch)) {
+		mask |= KONA_GPTIMER_STCS_STCM_SYNC(ch);
+		want = KONA_GPTIMER_STCS_COMPARE_ENABLE_SYNC(ch);
+	} else {
+		want = 0;
+	}
 
-	/* Clear compare (0) interrupt */
-	reg |= 1 << KONA_GPTIMER_STCS_TIMER_MATCH_SHIFT;
-	/* disable compare */
-	reg &= ~(1 << KONA_GPTIMER_STCS_COMPARE_ENABLE_SHIFT);
+	if (readl_poll_timeout_atomic(stcs, reg, (reg & mask) == want, 1,
+				      KONA_TIMER_SYNC_TIMEOUT_US))
+		pr_warn_once("bcm_kona_timer: channel %u does not sync\n", ch);
+}
 
-	writel(reg, base + KONA_GPTIMER_STCS_OFFSET);
+/* Disable channel @ch and clear its match. Called with kona_timer_lock held. */
+static void kona_timer_disable(unsigned int ch)
+{
+	void __iomem *stcs = timers.tmr_regs + KONA_GPTIMER_STCS_OFFSET;
+	u32 reg;
 
+	kona_timer_sync(ch);
+
+	reg = readl(stcs);
+	/* Writing 1 to a match bit clears it, so leave the other channels' at 0 */
+	reg &= ~(KONA_GPTIMER_STCS_TIMER_MATCH_MASK |
+		 KONA_GPTIMER_STCS_COMPARE_ENABLE(ch));
+	reg |= KONA_GPTIMER_STCS_TIMER_MATCH(ch);
+	writel(reg, stcs);
+}
+
+/* The counter runs from the 32 kHz clock: read it until two reads agree */
+static u32 kona_timer_read_lo(void)
+{
+	void __iomem *stclo = timers.tmr_regs + KONA_GPTIMER_STCLO_OFFSET;
+	u32 prev, lo = readl(stclo);
+	int tries = 100;
+
+	do {
+		prev = lo;
+		lo = readl(stclo);
+	} while (lo != prev && --tries);
+
+	return lo;
 }
 
 static int
@@ -103,40 +161,43 @@ kona_timer_get_counter(void __iomem *timer_base, uint32_t *msw, uint32_t *lsw)
 }
 
 static int kona_timer_set_next_event(unsigned long clc,
-				  struct clock_event_device *unused)
+				  struct clock_event_device *evt)
 {
-	/*
-	 * timer (0) is disabled by the timer interrupt already
-	 * so, here we reload the next event value and re-enable
-	 * the timer.
-	 *
-	 * This way, we are potentially losing the time between
-	 * timer-interrupt->set_next_event. CPU local timers, when
-	 * they come in should get rid of skew.
-	 */
+	struct kona_timer_channel *chan =
+		container_of(evt, struct kona_timer_channel, evt);
+	void __iomem *stcs = timers.tmr_regs + KONA_GPTIMER_STCS_OFFSET;
+	unsigned long flags;
+	u32 reg;
 
-	uint32_t lsw, msw;
-	uint32_t reg;
-	int ret;
+	raw_spin_lock_irqsave(&kona_timer_lock, flags);
 
-	ret = kona_timer_get_counter(timers.tmr_regs, &msw, &lsw);
-	if (ret)
-		return ret;
+	/* The match register can only be loaded while the channel is off */
+	kona_timer_disable(chan->ch);
+	kona_timer_sync(chan->ch);
 
-	/* Load the "next" event tick value */
-	writel(lsw + clc, timers.tmr_regs + KONA_GPTIMER_STCM0_OFFSET);
+	writel(kona_timer_read_lo() + clc,
+	       timers.tmr_regs + KONA_GPTIMER_STCM_OFFSET(chan->ch));
 
-	/* Enable compare */
-	reg = readl(timers.tmr_regs + KONA_GPTIMER_STCS_OFFSET);
-	reg |= (1 << KONA_GPTIMER_STCS_COMPARE_ENABLE_SHIFT);
-	writel(reg, timers.tmr_regs + KONA_GPTIMER_STCS_OFFSET);
+	reg = readl(stcs);
+	reg &= ~KONA_GPTIMER_STCS_TIMER_MATCH_MASK;
+	reg |= KONA_GPTIMER_STCS_COMPARE_ENABLE(chan->ch);
+	writel(reg, stcs);
+
+	raw_spin_unlock_irqrestore(&kona_timer_lock, flags);
 
 	return 0;
 }
 
 static int kona_timer_shutdown(struct clock_event_device *evt)
 {
-	kona_timer_disable_and_clear(timers.tmr_regs);
+	struct kona_timer_channel *chan =
+		container_of(evt, struct kona_timer_channel, evt);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&kona_timer_lock, flags);
+	kona_timer_disable(chan->ch);
+	raw_spin_unlock_irqrestore(&kona_timer_lock, flags);
+
 	return 0;
 }
 
@@ -155,19 +216,24 @@ static u64 notrace kona_timer_clocksource_read(struct clocksource *cs)
 	return kona_timer_sched_clock_read();
 }
 
-static struct clock_event_device kona_clockevent_timer = {
-	.name = "timer 1",
-	.features = CLOCK_EVT_FEAT_ONESHOT,
-	.set_next_event = kona_timer_set_next_event,
-	.set_state_shutdown = kona_timer_shutdown,
-	.tick_resume = kona_timer_shutdown,
+static struct kona_timer_channel kona_global_timer = {
+	.evt = {
+		.name = "timer 1",
+		.features = CLOCK_EVT_FEAT_ONESHOT,
+		.set_next_event = kona_timer_set_next_event,
+		.set_state_shutdown = kona_timer_shutdown,
+		.set_state_oneshot_stopped = kona_timer_shutdown,
+		.tick_resume = kona_timer_shutdown,
+	},
+	.ch = KONA_TIMER_GLOBAL_CHANNEL,
 };
 
 static void __init kona_timer_clockevents_init(void)
 {
-	kona_clockevent_timer.cpumask = cpumask_of(0);
-	clockevents_config_and_register(&kona_clockevent_timer,
-		arch_timer_rate, 6, 0xffffffff);
+	kona_global_timer.evt.cpumask = cpumask_of(0);
+	clockevents_config_and_register(&kona_global_timer.evt, arch_timer_rate,
+					KONA_TIMER_MIN_DELTA,
+					KONA_TIMER_MAX_DELTA);
 }
 
 static struct clocksource kona_clocksource_timer = {
@@ -180,9 +246,24 @@ static struct clocksource kona_clocksource_timer = {
 
 static irqreturn_t kona_timer_interrupt(int irq, void *dev_id)
 {
-	struct clock_event_device *evt = &kona_clockevent_timer;
+	struct kona_timer_channel *chan = dev_id;
+	struct clock_event_device *evt = &chan->evt;
+	bool fired;
 
-	kona_timer_disable_and_clear(timers.tmr_regs);
+	raw_spin_lock(&kona_timer_lock);
+	/*
+	 * A shutdown or a new event may have cleared the match while the
+	 * interrupt was on its way.
+	 */
+	fired = readl(timers.tmr_regs + KONA_GPTIMER_STCS_OFFSET) &
+		KONA_GPTIMER_STCS_TIMER_MATCH(chan->ch);
+	if (fired)
+		kona_timer_disable(chan->ch);
+	raw_spin_unlock(&kona_timer_lock);
+
+	if (!fired)
+		return IRQ_NONE;
+
 	evt->event_handler(evt);
 	return IRQ_HANDLED;
 }
@@ -236,13 +317,14 @@ static int __init kona_timer_init(struct device_node *node)
 
 	kona_timer_set_32bit_mode(node);
 
-	kona_timer_disable_and_clear(timers.tmr_regs);
+	kona_timer_shutdown(&kona_global_timer.evt);
 
 	kona_timer_clockevents_init();
 	if (request_irq(timers.tmr_irq, kona_timer_interrupt, IRQF_TIMER,
-			"Kona Timer Tick", NULL))
+			"Kona Timer Tick", &kona_global_timer))
 		pr_err("%s: request_irq() failed\n", "Kona Timer Tick");
-	kona_timer_set_next_event((arch_timer_rate / HZ), NULL);
+	kona_timer_set_next_event((arch_timer_rate / HZ),
+				  &kona_global_timer.evt);
 
 	/* Set up clocksource and sched clock */
 	clocksource_register_hz(&kona_clocksource_timer, arch_timer_rate);
