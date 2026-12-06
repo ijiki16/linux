@@ -8,9 +8,11 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/clockchips.h>
+#include <linux/cpuhotplug.h>
 #include <linux/types.h>
 #include <linux/clk.h>
 #include <linux/mfd/syscon.h>
+#include <linux/percpu.h>
 #include <linux/regmap.h>
 #include <linux/spinlock.h>
 
@@ -39,8 +41,10 @@
 #define KONA_GPTIMER_STCS_COMPARE_ENABLE_SYNC(ch)	BIT((ch) + 8)
 #define KONA_GPTIMER_STCS_STCM_SYNC(ch)			BIT((ch) + 12)
 
-/* The clock event device uses compare channel 0 */
+#define KONA_TIMER_CHANNELS			4
+/* Channel 0 is the global clock event device, CPU n uses channel 2 + n */
 #define KONA_TIMER_GLOBAL_CHANNEL		0
+#define KONA_TIMER_FIRST_LOCAL_CHANNEL		2
 
 #define KONA_TIMER_MIN_DELTA			6
 #define KONA_TIMER_MAX_DELTA			0x7fffffff
@@ -60,6 +64,8 @@
 struct kona_bcm_timers {
 	int tmr_irq;
 	void __iomem *tmr_regs;
+	/* Each channel compares on its own (32-bit mode) */
+	bool independent;
 };
 
 static struct kona_bcm_timers timers;
@@ -228,6 +234,8 @@ static struct kona_timer_channel kona_global_timer = {
 	.ch = KONA_TIMER_GLOBAL_CHANNEL,
 };
 
+static DEFINE_PER_CPU(struct kona_timer_channel, kona_local_timer);
+
 static void __init kona_timer_clockevents_init(void)
 {
 	kona_global_timer.evt.cpumask = cpumask_of(0);
@@ -268,28 +276,118 @@ static irqreturn_t kona_timer_interrupt(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+static int kona_timer_starting_cpu(unsigned int cpu)
+{
+	struct clock_event_device *evt = &per_cpu_ptr(&kona_local_timer, cpu)->evt;
+
+	evt->cpumask = cpumask_of(cpu);
+	irq_force_affinity(evt->irq, evt->cpumask);
+	clockevents_config_and_register(evt, arch_timer_rate,
+					KONA_TIMER_MIN_DELTA,
+					KONA_TIMER_MAX_DELTA);
+	enable_irq(evt->irq);
+
+	return 0;
+}
+
+static int kona_timer_dying_cpu(unsigned int cpu)
+{
+	struct clock_event_device *evt = &per_cpu_ptr(&kona_local_timer, cpu)->evt;
+
+	disable_irq_nosync(evt->irq);
+	kona_timer_shutdown(evt);
+
+	return 0;
+}
+
+/*
+ * Without a TWD or global timer, each CPU needs a clock event device of its
+ * own, or dummy_timer takes over its tick and high resolution timers stay
+ * off. The vendor kernel gives CPU n compare channel 2 + n for that, in
+ * 32-bit mode: in 64-bit mode channel 3 matches nothing.
+ */
+static void __init kona_timer_local_init(struct device_node *node)
+{
+	int needed = KONA_TIMER_FIRST_LOCAL_CHANNEL + nr_cpu_ids;
+	struct kona_timer_channel *chan;
+	unsigned int cpu, irq;
+
+	if (needed > KONA_TIMER_CHANNELS || of_irq_count(node) < needed)
+		return;
+
+	if (!timers.independent) {
+		pr_warn("bcm_kona_timer: channels not in 32-bit mode, no local timers\n");
+		return;
+	}
+
+	for_each_possible_cpu(cpu) {
+		chan = per_cpu_ptr(&kona_local_timer, cpu);
+		chan->ch = KONA_TIMER_FIRST_LOCAL_CHANNEL + cpu;
+		chan->evt.name = "local_timer";
+		chan->evt.features = CLOCK_EVT_FEAT_ONESHOT |
+				     CLOCK_EVT_FEAT_PERCPU;
+		chan->evt.rating = 250;
+		chan->evt.set_next_event = kona_timer_set_next_event;
+		chan->evt.set_state_shutdown = kona_timer_shutdown;
+		chan->evt.set_state_oneshot_stopped = kona_timer_shutdown;
+		chan->evt.tick_resume = kona_timer_shutdown;
+		kona_timer_shutdown(&chan->evt);
+
+		/* Enabled once the CPU is up and the interrupt routed to it */
+		irq = irq_of_parse_and_map(node, chan->ch);
+		if (irq)
+			irq_set_status_flags(irq, IRQ_NOAUTOEN);
+		if (!irq || request_irq(irq, kona_timer_interrupt,
+					IRQF_TIMER | IRQF_NOBALANCING,
+					"local_timer", chan)) {
+			pr_err("bcm_kona_timer: no interrupt for channel %u\n",
+			       chan->ch);
+			goto err;
+		}
+		chan->evt.irq = irq;
+	}
+
+	if (!cpuhp_setup_state(CPUHP_AP_BCM_KONA_TIMER_STARTING,
+			       "clockevents/bcm_kona/timer:starting",
+			       kona_timer_starting_cpu, kona_timer_dying_cpu))
+		return;
+
+	pr_err("bcm_kona_timer: cannot set up local timers\n");
+err:
+	for_each_possible_cpu(cpu) {
+		chan = per_cpu_ptr(&kona_local_timer, cpu);
+		if (chan->evt.irq > 0)
+			free_irq(chan->evt.irq, chan);
+		chan->evt.irq = 0;
+	}
+}
+
 /*
  * Puts the BCM21664 hub timer in 32-bit mode, so that each channel compares
- * on its own.
+ * on its own. Returns whether it is in that mode.
  */
-static void __init kona_timer_set_32bit_mode(struct device_node *node)
+static bool __init kona_timer_set_32bit_mode(struct device_node *node)
 {
 	struct regmap *chipreg;
 	int ret;
 
 	if (!of_device_is_compatible(node, "brcm,bcm21664-timer"))
-		return;
+		return false;
 
 	chipreg = syscon_regmap_lookup_by_phandle(node, "brcm,chipreg");
 	if (IS_ERR(chipreg)) {
 		pr_err("bcm_kona_timer: no CHIPREG: %pe\n", chipreg);
-		return;
+		return false;
 	}
 
 	ret = regmap_clear_bits(chipreg, BCM21664_CHIPREG_HUB_TIMER_WIDTH,
 				BCM21664_HUB_TIMER_64BIT_MODE);
-	if (ret)
+	if (ret) {
 		pr_err("bcm_kona_timer: cannot set 32-bit mode: %d\n", ret);
+		return false;
+	}
+
+	return true;
 }
 
 static int __init kona_timer_init(struct device_node *node)
@@ -315,7 +413,7 @@ static int __init kona_timer_init(struct device_node *node)
 	/* Setup IO addresses */
 	timers.tmr_regs = of_iomap(node, 0);
 
-	kona_timer_set_32bit_mode(node);
+	timers.independent = kona_timer_set_32bit_mode(node);
 
 	kona_timer_shutdown(&kona_global_timer.evt);
 
@@ -329,6 +427,8 @@ static int __init kona_timer_init(struct device_node *node)
 	/* Set up clocksource and sched clock */
 	clocksource_register_hz(&kona_clocksource_timer, arch_timer_rate);
 	sched_clock_register(kona_timer_sched_clock_read, 64, arch_timer_rate);
+
+	kona_timer_local_init(node);
 
 	return 0;
 }
