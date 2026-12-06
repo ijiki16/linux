@@ -11,24 +11,53 @@ maintainers:
 
 properties:
   compatible:
-    const: brcm,kona-timer
+    oneOf:
+      - const: brcm,kona-timer
+      - items:
+          - const: brcm,bcm21664-timer
+          - const: brcm,kona-timer
 
   reg:
     maxItems: 1
 
   interrupts:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: compare channel 0
+      - description: compare channel 1
+      - description: compare channel 2
+      - description: compare channel 3
 
   clocks:
     maxItems: 1
 
   clock-frequency: true
 
+  brcm,chipreg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The CHIPREG syscon. Its HUB_TIMER_WIDTH register selects 32-bit mode,
+      where each compare channel matches on its own, or 64-bit mode, where
+      channels 1 and 3 hold the upper words of channel 0's and 2's compares.
+
 oneOf:
   - required:
       - clocks
   - required:
       - clock-frequency
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: brcm,bcm21664-timer
+    then:
+      required:
+        - brcm,chipreg
+    else:
+      properties:
+        brcm,chipreg: false
 
 required:
   - compatible
