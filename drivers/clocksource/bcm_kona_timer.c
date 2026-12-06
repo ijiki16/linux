@@ -10,6 +10,8 @@
 #include <linux/clockchips.h>
 #include <linux/types.h>
 #include <linux/clk.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
 
 #include <linux/io.h>
 
@@ -25,6 +27,16 @@
 
 #define KONA_GPTIMER_STCS_TIMER_MATCH_SHIFT		0
 #define KONA_GPTIMER_STCS_COMPARE_ENABLE_SHIFT		4
+
+/*
+ * On the BCM21664 the CHIPREG HUB_TIMER_WIDTH register sets how the channels
+ * compare. In 64-bit mode, which the bootloader leaves on, channels 1 and 3
+ * hold the upper words of channel 0's and 2's compares against STCHI and
+ * never match themselves. In 32-bit mode each channel compares its own
+ * match register with STCLO.
+ */
+#define BCM21664_CHIPREG_HUB_TIMER_WIDTH	0xe8
+#define BCM21664_HUB_TIMER_64BIT_MODE		BIT(0)
 
 struct kona_bcm_timers {
 	int tmr_irq;
@@ -175,6 +187,30 @@ static irqreturn_t kona_timer_interrupt(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Puts the BCM21664 hub timer in 32-bit mode, so that each channel compares
+ * on its own.
+ */
+static void __init kona_timer_set_32bit_mode(struct device_node *node)
+{
+	struct regmap *chipreg;
+	int ret;
+
+	if (!of_device_is_compatible(node, "brcm,bcm21664-timer"))
+		return;
+
+	chipreg = syscon_regmap_lookup_by_phandle(node, "brcm,chipreg");
+	if (IS_ERR(chipreg)) {
+		pr_err("bcm_kona_timer: no CHIPREG: %pe\n", chipreg);
+		return;
+	}
+
+	ret = regmap_clear_bits(chipreg, BCM21664_CHIPREG_HUB_TIMER_WIDTH,
+				BCM21664_HUB_TIMER_64BIT_MODE);
+	if (ret)
+		pr_err("bcm_kona_timer: cannot set 32-bit mode: %d\n", ret);
+}
+
 static int __init kona_timer_init(struct device_node *node)
 {
 	u32 freq;
@@ -197,6 +233,8 @@ static int __init kona_timer_init(struct device_node *node)
 
 	/* Setup IO addresses */
 	timers.tmr_regs = of_iomap(node, 0);
+
+	kona_timer_set_32bit_mode(node);
 
 	kona_timer_disable_and_clear(timers.tmr_regs);
 

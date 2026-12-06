@@ -41,6 +41,7 @@ config BCM2835_TIMER
 config BCM_KONA_TIMER
 	bool "BCM mobile timer driver" if COMPILE_TEST
 	select CLKSRC_MMIO
+	select MFD_SYSCON
 	help
 	  Enables the support for the BCM Kona mobile timer driver.
 
